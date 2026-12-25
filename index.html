@@ -4,13 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Art Class Recorder</title>
+<link rel="manifest" href="manifest.json">
 <style>
 :root{color-scheme:light dark;--bg:#eef1f4;--ink:#1d2540;--panel:#fff;--blue:#2747a8;--red:#c4262e}
 @media(prefers-color-scheme:dark){:root{--bg:#161b2b;--ink:#e8ebf5;--panel:#222a42;--blue:#8aa6ff;--red:#ff6b70}}
 body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
 main{max-width:960px;margin:auto}
 h1{font:600 1.4rem Georgia,serif}
-canvas{width:100%;background:#000;border:6px solid var(--panel);box-sizing:border-box}
+canvas{touch-action:none;width:100%;background:#000;border:6px solid var(--panel);box-sizing:border-box}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;align-items:center}
 button,select{font:inherit;padding:8px 14px;border:1px solid var(--blue);border-radius:6px;background:var(--panel);color:var(--ink)}
 button[aria-pressed=true]{outline:3px solid var(--blue)}
@@ -40,6 +41,18 @@ button:disabled{opacity:.4}
 <label>Mic <select id="mic"></select></label>
 <label>Mic level <meter id="level" max="0.3"></meter></label>
 </div>
+<div class="row">
+<button id="view">Open student view</button>
+<button id="rot">Rotate camera</button>
+<button id="flip">Flip camera</button>
+<label>Zoom <input id="zoom" type="range" min="1" max="3" step="0.1" value="1"></label>
+</div>
+<div class="row">
+<button id="full">Reset recording area</button>
+<label><input id="count" type="checkbox"> 3-second countdown</label>
+<button id="folder">Choose save folder</button>
+</div>
+<p>Screen mode: drag a box on the preview to record only that area. Keys: R record, P pause, S stop.</p>
 <p id="msg" role="status">Start by turning on cameras and mic.</p>
 </main>
 <script>
@@ -49,6 +62,10 @@ const phoneV=vid(), faceV=vid(), screenV=vid();
 const ac=new AudioContext(), mix=ac.createMediaStreamDestination(), meter=ac.createAnalyser();
 let mode='art', micNode, shareNode, recorder, writer, chunks=[], seconds=0, writes=Promise.resolve();
 const say=t=>$('msg').textContent=t;
+let prefs={};try{prefs=JSON.parse(localStorage.getItem('prefs'))||{}}catch(e){}
+const keep=(k,v)=>{prefs[k]=v;try{localStorage.setItem('prefs',JSON.stringify(prefs))}catch(e){}};
+let rot=prefs.rot||0, flip=!!prefs.flip, crop=null, drag=null, shown=null, dir=null;
+const watch=(s,what)=>s.getTracks().forEach(t=>t.onended=()=>say(what+' disconnected. Connect it again.'));
 const stopTracks=s=>s&&s.getTracks().forEach(t=>t.stop());
 
 async function setVideo(el,id){
@@ -56,7 +73,7 @@ async function setVideo(el,id){
   if(!id) return;
   try{
     el.srcObject=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:id},width:{ideal:1280}}});
-    await el.play();
+    await el.play(); watch(el.srcObject,'A camera');
   }catch(e){say('That camera did not start. Check the connection, or pick another.')}
 }
 async function setMic(id){
@@ -64,7 +81,7 @@ async function setMic(id){
   if(!id) return;
   try{
     const s=await navigator.mediaDevices.getUserMedia({audio:{deviceId:{exact:id}}});
-    micNode=ac.createMediaStreamSource(s); micNode.connect(mix); micNode.connect(meter);
+    watch(s,'The mic'); micNode=ac.createMediaStreamSource(s); micNode.connect(mix); micNode.connect(meter);
   }catch(e){say('The mic did not start. Pick another.')}
 }
 $('allow').onclick=async()=>{
@@ -79,22 +96,23 @@ $('allow').onclick=async()=>{
     $(sel).selectedIndex=Math.min(1,$(sel).length-1);
   }
   if($('face').length>2) $('phone').selectedIndex=2;
+  for(const k of ['phone','face','mic']) if([...$(k).options].some(o=>o.value===prefs[k])) $(k).value=prefs[k];
   await setVideo(phoneV,$('phone').value); await setVideo(faceV,$('face').value); await setMic($('mic').value);
   say('Check that the artwork camera shows your drawing and the mic level moves.');
 };
-$('phone').onchange=e=>setVideo(phoneV,e.target.value);
-$('face').onchange=e=>setVideo(faceV,e.target.value);
-$('mic').onchange=e=>setMic(e.target.value);
+$('phone').onchange=e=>{keep('phone',e.target.value);setVideo(phoneV,e.target.value)};
+$('face').onchange=e=>{keep('face',e.target.value);setVideo(faceV,e.target.value)};
+$('mic').onchange=e=>{keep('mic',e.target.value);setMic(e.target.value)};
 
 function setMode(m){mode=m;$('art').setAttribute('aria-pressed',m==='art');$('scr').setAttribute('aria-pressed',m==='scr')}
 $('art').onclick=()=>setMode('art');
-$('scr').onclick=()=>setMode('scr');
+$('scr').onclick=()=>{setMode('scr');if(!screenV.srcObject||!screenV.srcObject.active)$('share').click()};
 $('share').onclick=async()=>{
   ac.resume();
   try{
     const s=await navigator.mediaDevices.getDisplayMedia({video:true,audio:true,systemAudio:'include'});
     stopTracks(screenV.srcObject); shareNode&&shareNode.disconnect(); shareNode=null;
-    screenV.srcObject=s; await screenV.play(); setMode('scr');
+    screenV.srcObject=s; crop=null; watch(s,'Screen sharing'); await screenV.play(); setMode('scr');
     if(s.getAudioTracks().length){shareNode=ac.createMediaStreamSource(s);shareNode.connect(mix);say('Screen and its sound are connected.')}
     else say('Screen connected without sound. Share again and turn on the audio switch.');
   }catch(e){say('Nothing was shared.')}
@@ -105,9 +123,24 @@ function fit(v,x,y,w,h){
   const k=Math.min(w/v.videoWidth,h/v.videoHeight), dw=v.videoWidth*k, dh=v.videoHeight*k;
   g.drawImage(v,x+(w-dw)/2,y+(h-dh)/2,dw,dh);
 }
+function art(){
+  const v=phoneV; if(!v.videoWidth) return;
+  const side=rot%180!==0, vw=v.videoWidth, vh=v.videoHeight;
+  const k=Math.min(1280/(side?vh:vw),720/(side?vw:vh))*$('zoom').value;
+  g.save();g.translate(640,360);g.scale(flip?-1:1,1);g.rotate(rot*Math.PI/180);
+  g.drawImage(v,-vw*k/2,-vh*k/2,vw*k,vh*k);g.restore();
+}
+function screen(){
+  const v=screenV; if(!v.videoWidth) return;
+  const c=crop||{x:0,y:0,w:v.videoWidth,h:v.videoHeight};
+  const k=Math.min(1280/c.w,720/c.h), w=c.w*k, h=c.h*k;
+  shown={x:(1280-w)/2,y:(720-h)/2,w,h,k,c};
+  g.drawImage(v,c.x,c.y,c.w,c.h,shown.x,shown.y,w,h);
+}
 function draw(){
   g.fillStyle='#000';g.fillRect(0,0,1280,720);
-  fit(mode==='art'?phoneV:screenV,0,0,1280,720);
+  mode==='art'?art():screen();
+  if(drag){g.strokeStyle='#ffd400';g.lineWidth=4;g.strokeRect(drag.x,drag.y,drag.x2-drag.x,drag.y2-drag.y)}
   fit(faceV,960,525,300,175);
   const a=new Float32Array(meter.fftSize);meter.getFloatTimeDomainData(a);
   $('level').value=Math.max(...a);
@@ -119,14 +152,22 @@ $('rec').onclick=async()=>{
   ac.resume();
   const type=['video/mp4;codecs=avc1,mp4a.40.2','video/webm;codecs=vp8,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
   const ext=type.includes('mp4')?'mp4':'webm';
-  const name='class-'+new Date().toISOString().slice(0,16).replace(/:/g,'-')+'.'+ext;
+  const name='class-'+new Date().toISOString().slice(0,19).replace(/:/g,'-')+'.'+ext;
   writer=null; chunks=[]; writes=Promise.resolve(); $('rec').disabled=true;
-  if(window.showSaveFilePicker){
+  if(dir){
+    try{
+      if(await dir.requestPermission({mode:'readwrite'})!=='granted') throw 0;
+      writer=await (await dir.getFileHandle(name,{create:true})).createWritable();
+    }catch(e){$('rec').disabled=false;return say('Folder access was not allowed. Choose the folder again.')}
+  }else if(window.showSaveFilePicker){
     try{
       const h=await showSaveFilePicker({suggestedName:name,startIn:'videos'});
       writer=await h.createWritable();
-    }catch(e){$('rec').disabled=false;return say('Recording not started. Choose where to save first.')}
+    }catch(e){
+      if(e.name==='AbortError'){$('rec').disabled=false;return say('Recording not started. Choose where to save first.')}
+    }
   }
+  if($('count').checked) for(let n=3;n;n--){say('Starting in '+n);await new Promise(r=>setTimeout(r,1000))}
   const stream=new MediaStream([...$('c').captureStream(30).getTracks(),...mix.stream.getTracks()]);
   recorder=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:2500000});
   recorder.ondataavailable=e=>{
@@ -142,6 +183,7 @@ $('rec').onclick=async()=>{
     $('rec').disabled=false;
   };
   seconds=0; $('time').textContent='00:00:00';
+  recorder.onerror=()=>say('Recording stopped because of an error.');
   recorder.start(2000);
   $('pause').disabled=$('stop').disabled=false; say('Recording. Keep this tab open.');
 };
@@ -157,6 +199,50 @@ $('stop').onclick=()=>{
 setInterval(()=>{
   if(recorder&&recorder.state==='recording') $('time').textContent=new Date(++seconds*1000).toISOString().slice(11,19);
 },1000);
+$('rot').onclick=()=>{rot=(rot+90)%360;keep('rot',rot)};
+$('flip').onclick=()=>{flip=!flip;keep('flip',flip)};
+$('zoom').value=prefs.zoom||1; $('zoom').oninput=e=>keep('zoom',e.target.value);
+$('count').checked=!!prefs.count; $('count').onchange=e=>keep('count',e.target.checked);
+$('full').onclick=()=>crop=null;
+const point=e=>{const r=$('c').getBoundingClientRect();return{x:(e.clientX-r.left)*1280/r.width,y:(e.clientY-r.top)*720/r.height}};
+$('c').onpointerdown=e=>{if(mode!=='scr'||!shown)return;const p=point(e);drag={...p,x2:p.x,y2:p.y};$('c').setPointerCapture(e.pointerId)};
+$('c').onpointermove=e=>{if(drag){const p=point(e);drag.x2=p.x;drag.y2=p.y}};
+$('c').onpointerup=()=>{
+  if(!drag)return;
+  const clamp=(v,m)=>Math.max(0,Math.min(m,v)), {x,y,w,h,k,c}=shown;
+  const x1=clamp(Math.min(drag.x,drag.x2)-x,w), x2=clamp(Math.max(drag.x,drag.x2)-x,w);
+  const y1=clamp(Math.min(drag.y,drag.y2)-y,h), y2=clamp(Math.max(drag.y,drag.y2)-y,h);
+  if(x2-x1>40&&y2-y1>40) crop={x:c.x+x1/k,y:c.y+y1/k,w:(x2-x1)/k,h:(y2-y1)/k};
+  drag=null;
+};
+$('view').onclick=()=>{
+  const w=window.open('','studentview','width=960,height=540');
+  if(!w) return say('Allow pop-ups for this page, then try again.');
+  w.document.title='Student view';
+  w.document.body.style.cssText='margin:0;background:#000';
+  const v=w.document.createElement('video');
+  v.muted=v.autoplay=true; v.style.cssText='width:100%;height:100vh';
+  v.srcObject=$('c').captureStream(30); w.document.body.replaceChildren(v);
+};
+const store=(mode,fn)=>new Promise(res=>{
+  const o=indexedDB.open('rec',1);
+  o.onupgradeneeded=()=>o.result.createObjectStore('s');
+  o.onsuccess=()=>{const r=fn(o.result.transaction('s',mode).objectStore('s'));r.onsuccess=()=>res(r.result)};
+});
+store('readonly',t=>t.get('dir')).then(d=>{if(d){dir=d;$('folder').textContent='Save folder: '+d.name}});
+$('folder').onclick=async()=>{
+  if(!window.showDirectoryPicker) return say('This browser saves to Downloads.');
+  try{
+    dir=await showDirectoryPicker({mode:'readwrite'});
+    $('folder').textContent='Save folder: '+dir.name;
+    store('readwrite',t=>t.put(dir,'dir'));
+  }catch(e){}
+};
+onkeydown=e=>{
+  if(e.repeat||e.ctrlKey||e.metaKey||e.altKey||e.target.matches('select,input'))return;
+  const id={r:'rec',p:'pause',s:'stop'}[e.key.toLowerCase()]; if(id)$(id).click();
+};
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 onbeforeunload=e=>{if(recorder&&recorder.state!=='inactive') e.preventDefault()};
 </script>
 </body>
