@@ -62,7 +62,7 @@ const phoneV=vid(), faceV=vid(), screenV=vid();
 const ac=new AudioContext(), mix=ac.createMediaStreamDestination(), meter=ac.createAnalyser();
 let mode='art', micNode, shareNode, recorder, writer, chunks=[], seconds=0, writes=Promise.resolve();
 const say=t=>$('msg').textContent=t;
-let prefs={};try{prefs=JSON.parse(localStorage.getItem('prefs'))||{}}catch(e){}
+let handle, fixing=false, prefs={};try{prefs=JSON.parse(localStorage.getItem('prefs'))||{}}catch(e){}
 const keep=(k,v)=>{prefs[k]=v;try{localStorage.setItem('prefs',JSON.stringify(prefs))}catch(e){}};
 let rot=prefs.rot||0, flip=!!prefs.flip, crop=null, drag=null, shown=null, dir=null;
 const watch=(s,what)=>s.getTracks().forEach(t=>t.onended=()=>say(what+' disconnected. Connect it again.'));
@@ -148,21 +148,36 @@ function draw(){
 // A worker keeps drawing when this tab is in the background
 new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),33)']))).onmessage=draw;
 
+async function addSeekBar(blob,ext,file){
+  try{
+    const m=await import('https://cdn.jsdelivr.net/npm/mediabunny@1.50.9/+esm');
+    const input=new m.Input({source:new m.BlobSource(blob),formats:m.ALL_FORMATS});
+    const target=file?new m.StreamTarget(file,{chunked:true}):new m.BufferTarget();
+    const output=new m.Output({format:ext==='mp4'?new m.Mp4OutputFormat():new m.WebMOutputFormat(),target});
+    const job=await m.Conversion.init({input,output});
+    if(!job.isValid||job.discardedTracks.length) throw new Error('tracks lost');
+    await job.execute();
+    if(!file) return new Blob([target.buffer],{type:blob.type});
+  }catch(e){
+    if(file) await file.abort().catch(()=>{});
+    throw e;
+  }
+}
 $('rec').onclick=async()=>{
   ac.resume();
   const type=['video/mp4;codecs=avc1,mp4a.40.2','video/webm;codecs=vp8,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
   const ext=type.includes('mp4')?'mp4':'webm';
   const name='class-'+new Date().toISOString().slice(0,19).replace(/:/g,'-')+'.'+ext;
-  writer=null; chunks=[]; writes=Promise.resolve(); $('rec').disabled=true;
+  writer=null; handle=null; chunks=[]; writes=Promise.resolve(); $('rec').disabled=true;
   if(dir){
     try{
       if(await dir.requestPermission({mode:'readwrite'})!=='granted') throw 0;
-      writer=await (await dir.getFileHandle(name,{create:true})).createWritable();
+      handle=await dir.getFileHandle(name,{create:true}); writer=await handle.createWritable();
     }catch(e){$('rec').disabled=false;return say('Folder access was not allowed. Choose the folder again.')}
   }else if(window.showSaveFilePicker){
     try{
-      const h=await showSaveFilePicker({suggestedName:name,startIn:'videos'});
-      writer=await h.createWritable();
+      handle=await showSaveFilePicker({suggestedName:name,startIn:'videos'});
+      writer=await handle.createWritable();
     }catch(e){
       if(e.name==='AbortError'){$('rec').disabled=false;return say('Recording not started. Choose where to save first.')}
     }
@@ -175,12 +190,22 @@ $('rec').onclick=async()=>{
     else chunks.push(e.data);
   };
   recorder.onstop=async()=>{
+    fixing=true;
     try{
-      if(writer){await writes;await writer.close()}
-      else{Object.assign(document.createElement('a'),{href:URL.createObjectURL(new Blob(chunks,{type})),download:name}).click()}
-      say('Recording saved.');
+      if(writer){
+        await writes; await writer.close();
+        say('Saved. Adding the seek bar, keep this tab open.');
+        try{await addSeekBar(await handle.getFile(),ext,await handle.createWritable());say('Recording saved with seek bar.')}
+        catch(e){say('Recording saved, but the seek bar could not be added.')}
+      }else{
+        let blob=new Blob(chunks,{type}), note='Recording saved with seek bar.';
+        say('Adding the seek bar, keep this tab open.');
+        try{blob=await addSeekBar(blob,ext)}catch(e){note='Recording saved, but the seek bar could not be added.'}
+        Object.assign(document.createElement('a'),{href:URL.createObjectURL(blob),download:name}).click();
+        say(note);
+      }
     }catch(e){say('The recording could not be saved. Check free space.')}
-    $('rec').disabled=false;
+    fixing=false; $('rec').disabled=false;
   };
   seconds=0; $('time').textContent='00:00:00';
   recorder.onerror=()=>say('Recording stopped because of an error.');
@@ -243,7 +268,7 @@ onkeydown=e=>{
   const id={r:'rec',p:'pause',s:'stop'}[e.key.toLowerCase()]; if(id)$(id).click();
 };
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
-onbeforeunload=e=>{if(recorder&&recorder.state!=='inactive') e.preventDefault()};
+onbeforeunload=e=>{if(fixing||(recorder&&recorder.state!=='inactive')) e.preventDefault()};
 </script>
 </body>
 </html>
